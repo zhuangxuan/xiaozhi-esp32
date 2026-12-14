@@ -16,6 +16,7 @@
 #include <esp_netif.h>
 
 #include <atomic>
+#include <cstdio>
 #include <string>
 
 namespace {
@@ -41,6 +42,21 @@ int ClampAxis(int value) {
         return -100;
     }
     return value;
+}
+
+void ShowOnScreen(const char* text) {
+    auto* display = Board::GetInstance().GetDisplay();
+    if (display == nullptr || text == nullptr) {
+        return;
+    }
+    display->SetStatus(text);
+    display->SetChatMessage("system", text);
+}
+
+void ShowDrive(int throttle, int steer) {
+    char line[48];
+    snprintf(line, sizeof(line), "油门 %d  转向 %d", throttle, steer);
+    ShowOnScreen(line);
 }
 
 void SetPulse(ledc_channel_t channel, int axis) {
@@ -70,7 +86,6 @@ void InitPwm() {
         cfg.gpio_num = pin;
         cfg.speed_mode = LEDC_LOW_SPEED_MODE;
         cfg.channel = channel;
-        cfg.intr_type = LEDC_INTR_DISABLE;
         cfg.timer_sel = LEDC_TIMER_1;
         cfg.duty = 0;
         cfg.hpoint = 0;
@@ -97,11 +112,7 @@ void ApplyCommand(const char* data, size_t len) {
         cJSON* code = cJSON_GetObjectItem(root, "pairCode");
         if (cJSON_IsString(code) && code->valuestring != nullptr) {
             std::string text = std::string("配对码 ") + code->valuestring;
-            auto* display = Board::GetInstance().GetDisplay();
-            if (display != nullptr) {
-                display->SetStatus(code->valuestring);
-                display->SetChatMessage("system", text.c_str());
-            }
+            ShowOnScreen(text.c_str());
             ESP_LOGI(TAG, "pair code %s", code->valuestring);
         }
         cJSON_Delete(root);
@@ -138,7 +149,7 @@ void ApplyCommand(const char* data, size_t len) {
     g_last_seq.store(seq);
     int64_t now = esp_timer_get_time();
     int64_t logged = g_last_rx_us.exchange(now);
-    if (throttle == 0 && steer == 0 || now - logged >= 500 * 1000) {
+    if ((throttle == 0 && steer == 0) || now - logged >= 500 * 1000) {
         ESP_LOGI(TAG, "drive seq=%lld throttle=%d steer=%d", static_cast<long long>(seq), throttle, steer);
     }
     cJSON_Delete(root);
@@ -199,6 +210,9 @@ std::string BuildHeartbeat() {
 }
 
 void PwmTask(void* /*arg*/) {
+    int shown_throttle = 0;
+    int shown_steer = 0;
+    bool showing_drive = false;
     while (true) {
         int64_t now = esp_timer_get_time();
         int64_t last = g_last_rx_us.load();
@@ -213,6 +227,14 @@ void PwmTask(void* /*arg*/) {
         }
         SetPulse(LEDC_CHANNEL_1, throttle);
         SetPulse(LEDC_CHANNEL_2, steer);
+        if (last > 0 && (!showing_drive || throttle != shown_throttle || steer != shown_steer)) {
+            shown_throttle = throttle;
+            shown_steer = steer;
+            showing_drive = true;
+            ShowDrive(throttle, steer);
+        } else if (last == 0) {
+            showing_drive = false;
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
@@ -276,10 +298,7 @@ void NetTask(void* /*arg*/) {
         g_throttle.store(0);
         g_steer.store(0);
         ESP_LOGW(TAG, "link down, outputs centered");
-        auto* display = Board::GetInstance().GetDisplay();
-        if (display != nullptr) {
-            display->SetStatus("遥控断开");
-        }
+        ShowOnScreen("遥控断开");
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
